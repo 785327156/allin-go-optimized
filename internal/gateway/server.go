@@ -450,6 +450,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, apiPath string,
 	// 只读，不改 body —— 任何改写都会打乱缓存前缀。
 	if statsOn {
 		recordToolTraffic(body)
+		// 工具按需注入：更新剔除列表 + 从请求体里剔除纯成本工具。
+		// 默认关闭（toolFilterEnabled=false），通过面板或配置开启。
+		updateToolFilter()
+		body, _ = filterToolsFromBody(body)
 	}
 
 	// 工具调用结构校验（tool_contract.go）。

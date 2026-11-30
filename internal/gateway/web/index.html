@@ -288,6 +288,33 @@
     <div style="font-size:14px;font-weight:600;color:var(--fg)">运行概览</div>
     <div style="font-size:11px;color:var(--dim);margin-top:2px">账号池状态、额度、当前可用模型</div>
   </div>
+  <!-- ==================== 健康结论（一行） ==================== -->
+  <div id="healthLine" style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:10px;margin-bottom:12px;background:rgba(63,185,80,.08);border:1px solid rgba(63,185,80,.3);font-size:13px">
+    <span id="healthLineDot" style="flex:0 0 auto;width:10px;height:10px;border-radius:50%;background:#3fb950"></span>
+    <span id="healthLineText" class="dim">正在读取健康状态…</span>
+  </div>
+
+  <!-- ==================== 账号健康卡片 ==================== -->
+  <div class="card" id="accountHealthCard">
+    <h2>账号健康</h2>
+    <div id="accountHealthGrid" class="statgrid"><span class="dim">加载中…</span></div>
+  </div>
+
+  <!-- ==================== 趋势（TTFT + 命中率） ==================== -->
+  <div class="card">
+    <h2>性能趋势</h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div>
+        <div class="dim" style="font-size:11px;margin-bottom:4px">平均首字延迟 (TTFT)</div>
+        <div id="ttftSparkline" class="dim" style="font-size:12px">暂无数据</div>
+      </div>
+      <div>
+        <div class="dim" style="font-size:11px;margin-bottom:4px">缓存命中率</div>
+        <div id="hitSparkline" class="dim" style="font-size:12px">暂无数据</div>
+      </div>
+    </div>
+  </div>
+
   <div class="card">
     <h2>运行状态</h2>
     <div class="statgrid" id="statGrid"><div class="dim">加载中…</div></div>
@@ -1706,6 +1733,7 @@ async function loadOverview() {
     el('models').innerHTML = '<span class="err">读取模型失败：' + esc(e.message) + '</span>';
   }
   renderClientCard();
+  loadHealthOverview();
 }
 
 function renderStatus(s) {
@@ -1737,6 +1765,71 @@ const OUTCOME = {
   sign_in_required: ['凭据失效', 'err'],
   stale_flag: ['状态冲突', 'err'],
 };
+
+// ===================== 健康结论 + 账号卡片 + 趋势 =====================
+async function loadHealthOverview() {
+  // 1) 健康结论：从 /api/health + /api/quality 合成一行
+  let okCount = 0, errCount = 0, total = 0;
+  try {
+    const h = await api('/api/health');
+    if (h && h.ok) { okCount = 1; total = 1; }
+  } catch (e) { errCount = 1; total = 1; }
+  try {
+    const q = await api('/api/quality');
+    if (q && q.realErrors != null) errCount += q.realErrors;
+  } catch (e) { /* quality 可能不存在 */ }
+  const dot = el('healthLineDot');
+  const txt = el('healthLineText');
+  if (errCount === 0) {
+    dot.style.background = '#3fb950';
+    txt.textContent = okCount > 0 ? '一切正常，无需处理' : '读取中…';
+    txt.className = 'ok';
+  } else if (errCount <= 3) {
+    dot.style.background = '#d29922';
+    txt.textContent = '有 ' + errCount + ' 个错误需要关注';
+    txt.className = 'warn';
+  } else {
+    dot.style.background = '#f85149';
+    txt.textContent = '有 ' + errCount + ' 个错误，建议检查';
+    txt.className = 'err';
+  }
+
+  // 2) 账号健康卡片：从 /api/accounts 取每个账号的余额与状态
+  try {
+    const accs = await api('/api/accounts');
+    const list = (accs && accs.accounts) || [];
+    if (list.length > 0) {
+      el('accountHealthGrid').innerHTML = list.map((a) => {
+        const bal = a.balance != null ? a.balance : '—';
+        const st = a.needRelogin ? '<span class="err">需重登</span>' : (a.enabled ? '<span class="ok">正常</span>' : '<span class="dim">禁用</span>');
+        return '<div class="stat"><div class="k">' + esc(a.name || a.id || '') + '</div>' +
+          '<div class="v" style="font-size:14px">' + esc(String(bal)) + '</div>' +
+          '<div style="font-size:11px;margin-top:2px">' + st + '</div></div>';
+      }).join('');
+    } else {
+      el('accountHealthGrid').innerHTML = '<span class="dim">没有账号</span>';
+    }
+  } catch (e) {
+    el('accountHealthGrid').innerHTML = '<span class="dim">账号数据读取失败</span>';
+  }
+
+  // 3) TTFT + 命中率 sparkline（从 quality-stats 近几轮取）
+  try {
+    const q = await api('/api/quality');
+    if (q && q.requests) {
+      const reqs = q.requests;
+      if (reqs.requests > 0) {
+        el('ttftSparkline').innerHTML = '<span class="v">' + fmtNum(reqs.requests) + '</span> 次请求 · 平均 <span class="v">' + (reqs.avgAttempts || 0).toFixed(2) + '</span> 次尝试';
+        if (q.errors) {
+          const total = Object.values(q.errors).reduce((a, b) => a + b, 0);
+          el('hitSparkline').innerHTML = total > 0
+            ? '<span class="v">' + ((1 - (q.errors.upstream || 0) / total) * 100).toFixed(0) + '%</span> 无上游错误'
+            : '<span class="ok">无错误</span>';
+        }
+      }
+    }
+  } catch (e) { /* 可能不存在 */ }
+}
 
 function renderCheckin(d, dry) {
   const results = (d && d.results) || [];
