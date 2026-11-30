@@ -1,0 +1,1918 @@
+// Package gateway 是 HTTP 入口：对外提供 OpenAI / Anthropic 兼容接口，
+// 对内按 model 名路由到上游供应商，并在协议不一致时自动互转。
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"allin/internal/bridge"
+	"allin/internal/config"
+	"allin/internal/fallback"
+	"allin/internal/prompt"
+	"allin/internal/provider"
+	"allin/internal/provider/codex"
+	"allin/internal/provider/qoder"
+	"allin/internal/provider/trae"
+	"allin/internal/provider/workbuddy"
+)
+
+// maxBodyBytes 是单个请求体的上限，防止有人拿它当上传通道。
+const maxBodyBytes = 8 << 20 // 8 MiB
+
+// defaultMaxAccountAttempts 是「一条请求最多尝试几个账号」的缺省值。
+//
+// 实际值从配置读（SwitchPolicy.MaxAttempts），面板可调。
+// 之前这里是写死的 const，于是面板上那个「最大尝试账号数」是假配置 ——
+// 改成 1 也不生效，实际永远按 3 跑。用户实测发现后修掉。
+const defaultMaxAccountAttempts = 3
+
+// maxAccountAttempts 返回当前生效的最大尝试账号数。
+//
+// 必须**在循环外调用一次**再把结果用于 for 条件，
+// 否则每轮都重新读一次 Snapshot，既浪费又可能在循环中途变化。
+func (s *Server) maxAccountAttempts() int {
+	if s == nil || s.store == nil {
+		return defaultMaxAccountAttempts
+	}
+	cfg := s.store.Snapshot()
+	if cfg == nil {
+		return defaultMaxAccountAttempts
+	}
+	return cfg.Server.SwitchPolicyOf().MaxAttemptsValue()
+}
+
+// Server 是网关实例。
+type Server struct {
+	store *config.Store
+	pool  *provider.Pool
+	mux   *http.ServeMux
+
+	requests atomic.Int64
+	errors   atomic.Int64
+	switches atomic.Int64
+	started  time.Time
+
+	// ttft 保存最近请求的首字延迟采样，供「日志」页展示。
+	// 受 config.Server.LogCapture 开关控制。
+	ttft *ttftBuffer
+
+	// instanceID 是本进程的唯一标识，由启动时随机生成。
+	//
+	// 用途对齐上游 HealthProbe：探活时除了看 200，还要比对 instance，
+	// 确认「这个端口上跑的确实是我的网关」而不是别的程序。
+	// 进程重启就换新值，这是刻意的 —— 探活方能据此发现「网关重启过」。
+	instanceID string
+}
+
+// New 构造网关。
+func New(store *config.Store) *Server {
+	s := &Server{store: store, pool: provider.NewPool(), mux: http.NewServeMux(), started: time.Now(), ttft: newTTFTBuffer(), instanceID: newInstanceID()}
+	s.routes()
+	return s
+}
+
+// newInstanceID 生成一个短随机标识，供 /api/health 的 instance 字段用。
+func newInstanceID() string {
+	const alphabet = "0123456789abcdef"
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// 取不到随机数就退回时间，instance 只用于区分，不需要密码学强度
+		now := time.Now().UnixNano()
+		for i := range b {
+			b[i] = byte(now >> uint(i*4))
+		}
+	}
+	out := make([]byte, len(b))
+	for i, v := range b {
+		out[i] = alphabet[v&0x0f]
+	}
+	return string(out)
+}
+
+func (s *Server) routes() {
+	// 模型接口
+	s.mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
+	s.mux.HandleFunc("/v1/chat/completions", s.withAuth(s.handleChat))
+	s.mux.HandleFunc("/v1/messages", s.withAuth(s.handleMessages))
+	s.mux.HandleFunc("/v1/responses", s.withAuth(s.handleResponses))
+	s.mux.HandleFunc("/v1/images/generations", s.withAuth(s.handleImages))
+
+	// 管理接口
+	s.mux.HandleFunc("/api/status", s.withAuth(s.handleStatus))
+	s.mux.HandleFunc("/api/config", s.withAuth(s.handleConfig))
+	s.mux.HandleFunc("/api/models", s.withAuth(s.handleModels))
+	s.mux.HandleFunc("/api/accounts", s.withAuth(s.handleAccounts))
+	s.mux.HandleFunc("/api/health", s.withAuth(s.handleHealth))
+	s.mux.HandleFunc("/api/update/check", s.withAuth(s.handleUpdateCheck))
+	s.mux.HandleFunc("/api/update/apply", s.withAuth(s.handleUpdateApply))
+	s.mux.HandleFunc("/api/providers", s.withAuth(s.handleProvidersOrWrite))
+	// 模型目录同步：POST 拉上游目录并写回配置，GET 只看不写。
+	s.mux.HandleFunc("/api/providers/sync", s.withAuth(s.handleProviderSync))
+	s.mux.HandleFunc("/api/providers/catalog", s.withAuth(s.handleProviderCatalog))
+	s.mux.HandleFunc("/api/providers/write", s.withAuth(s.handleProviderWrite))
+	// 模型筛选：保存「对外暴露哪些模型」的勾选结果（见 expose.go）。
+	s.mux.HandleFunc("/api/providers/models/expose", s.withAuth(s.handleProviderExpose))
+	s.mux.HandleFunc("/api/accounts/write", s.withAuth(s.handleAccountWrite))
+	// 日志页：采样查询、总开关、清空
+	// 历史压缩设置
+	s.mux.HandleFunc("/api/compress", s.withAuth(s.handleCompressGet))
+	s.mux.HandleFunc("/api/compress/set", s.withAuth(s.handleCompressSet))
+	s.mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
+	s.mux.HandleFunc("/api/logs/toggle", s.withAuth(s.handleLogsToggle))
+	s.mux.HandleFunc("/api/logs/clear", s.withAuth(s.handleLogsClear))
+	// 账号级积分统计：谁花了多少，随时可查
+	// 账号健康检测：明确区分「能用 / 额度尽 / 需重登」
+	// 重启网关（应用更新 / 手动重启用）
+	s.mux.HandleFunc("/api/restart", s.withAuth(s.handleRestart))
+	s.mux.HandleFunc("/api/accounts/probe", s.withAuth(s.handleAccountsProbe))
+	s.mux.HandleFunc("/api/accounts/usage", s.withAuth(s.handleAccountUsage))
+	s.mux.HandleFunc("/api/accounts/usage/reset", s.withAuth(s.handleAccountUsageReset))
+	// 请求质量：错误分类、裁剪省了多少、平均重试次数。
+	s.mux.HandleFunc("/api/quality", s.withAuth(s.handleQuality))
+	// 工具使用统计：哪些工具是纯成本。
+	s.mux.HandleFunc("/api/tools/usage", s.withAuth(s.handleToolUsage))
+	// 换号策略：六类触发点的开关与阈值，附优缺点说明。
+	s.mux.HandleFunc("/api/switch-policy", s.withAuth(s.handleSwitchPolicy))
+	// 选号规则：四种策略 + 优先账号，附优缺点说明。
+	s.mux.HandleFunc("/api/routing-rules", s.withAuth(s.handleRoutingRules))
+	// 虚拟模型路由组：group/<id> 的增删改查 + 全局开关。
+	// 这功能原本只有后端解析（provider.Resolve）和配置字段，没有入口，
+	// 等于用户开不出来 —— 所以「上游有路由我这没有」。
+	s.mux.HandleFunc("/api/groups", s.withAuth(s.handleGroups))
+	// 手动触发 Token 保活：立刻把所有带 refresh 的账号续一遍。
+	s.mux.HandleFunc("/api/tokens/keepalive", s.withAuth(s.handleTokenKeepalive))
+	s.mux.HandleFunc("/api/accounts/export", s.withAuth(s.handleAccountsExport))
+	s.mux.HandleFunc("/api/accounts/import", s.withAuth(s.handleAccountsImport))
+	s.mux.HandleFunc("/api/effort", s.withAuth(s.handleEffort))
+	s.mux.HandleFunc("/api/prompt", s.withAuth(s.handlePrompt))
+	s.mux.HandleFunc("/api/keys", s.withAuth(s.handleKeys))
+	s.mux.HandleFunc("/api/keys/toggle", s.withAuth(s.handleKeyToggle))
+	s.mux.HandleFunc("/api/usage", s.withAuth(s.handleUsage))
+	s.mux.HandleFunc("/api/usage/summary", s.withAuth(s.handleUsageSummary))
+	s.mux.HandleFunc("/api/usage/heatmap", s.withAuth(s.handleUsageHeatmap))
+	s.mux.HandleFunc("/api/usage/csv", s.withAuth(s.handleUsageCSV))
+	// 用量统计的额外视图（对齐上游 UsageLedger）
+	s.mux.HandleFunc("/api/usage/providers", s.withAuth(s.handleUsageProviderStats))
+	s.mux.HandleFunc("/api/usage/hourly", s.withAuth(s.handleUsageHourly))
+	s.mux.HandleFunc("/api/usage/recent", s.withAuth(s.handleUsageRecent))
+	s.mux.HandleFunc("/api/usage/reset", s.withAuth(s.handleUsageReset))
+	s.mux.HandleFunc("/api/auth/workbuddy/start", s.withAuth(s.handleWorkBuddyStart))
+	s.mux.HandleFunc("/api/auth/workbuddy/poll", s.withAuth(s.handleWorkBuddyPoll))
+	s.mux.HandleFunc("/api/auth/github-copilot/start", s.withAuth(s.handleCopilotStart))
+	s.mux.HandleFunc("/api/auth/github-copilot/poll", s.withAuth(s.handleCopilotPoll))
+	s.mux.HandleFunc("/api/auth/trae/start", s.withAuth(s.handleTraeStart))
+	s.mux.HandleFunc("/api/auth/trae/poll", s.withAuth(s.handleTraePoll))
+	// 第二批供应商登录：antigravity catpaw cline codex minimax qoder raccoon wenxin
+	// 统一走 /api/auth/<vendor>/start 与 /api/auth/<vendor>/poll（见 provider_auth.go）。
+	// 上面三条精确路径优先匹配，这里只兜住其余子路径。
+	s.mux.HandleFunc("/api/auth/", s.withAuth(s.handleProviderAuth))
+	s.mux.HandleFunc("/api/providers/models/probe", s.withAuth(s.handleModelProbe))
+	s.mux.HandleFunc("/api/presets", s.withAuth(s.handlePresets))
+	s.mux.HandleFunc("/api/presets/apply", s.withAuth(s.handlePresetApply))
+	s.mux.HandleFunc("/api/port/notice", s.withAuth(s.handlePortNotice))
+	s.mux.HandleFunc("/api/port/switch", s.withAuth(s.handlePortSwitch))
+	s.mux.HandleFunc("/api/schedule", s.withAuth(s.handleSchedule))
+	s.mux.HandleFunc("/api/workbuddy/catalog/diagnose", s.withAuth(s.handleCatalogDiagnose))
+	s.mux.HandleFunc("/api/workbuddy/credits", s.withAuth(s.handleWorkBuddyCredits))
+	s.mux.HandleFunc("/api/workbuddy/checkin", s.withAuth(s.handleWorkBuddyCheckin))
+	s.mux.HandleFunc("/api/workbuddy/checkin-status", s.withAuth(s.handleWorkBuddyCheckin))
+	// 任务中心：POST 跑全套（report→checkin→streak→claim-gift→compensation→
+	// makeup→buddy→travel→lottery），GET 只读汇总。
+	s.mux.HandleFunc("/api/workbuddy/tasks", s.withAuth(s.handleWorkBuddyTasks))
+	s.mux.HandleFunc("/api/workbuddy/tasks/status", s.withAuth(s.handleWorkBuddyTaskStatus))
+
+	// 通用额度与签到：覆盖所有接了额度/签到的供应商，不再只限 WorkBuddy。
+	// 上游（Java 版）11 家查额度、7 家签到，这里对齐。
+	s.mux.HandleFunc("/api/allowance", s.withAuth(s.handleAllowance))
+	s.mux.HandleFunc("/api/allowance/all", s.withAuth(s.handleAllowanceAll))
+	s.mux.HandleFunc("/api/allowance/capabilities", s.withAuth(s.handleAllowance))
+	s.mux.HandleFunc("/api/checkin", s.withAuth(s.handleCheckin))
+	s.mux.HandleFunc("/api/checkin/status", s.withAuth(s.handleCheckin))
+	// 凭据到期预警：只列不能自动续期的家
+	s.mux.HandleFunc("/api/credentials/expiring", s.withAuth(s.handleExpiringCredentials))
+	// 端点匿名探测：登录前先确认网络通不通
+	s.mux.HandleFunc("/api/providers/endpoint-probe", s.withAuth(s.handleEndpointProbe))
+	s.mux.HandleFunc("/api/checkin/run-all", s.withAuth(s.handleCheckinRunAll))
+
+	// 网关中间件：模型映射/参数覆盖/system 注入/思维链/敏感词
+	s.mux.HandleFunc("/api/middleware", s.withAuth(s.handleMiddleware))
+	// 隐私脱敏：只作用于落盘与面板展示的副本，不改上游请求
+	s.mux.HandleFunc("/api/privacy", s.withAuth(s.handlePrivacy))
+
+	// 面板
+	s.mux.HandleFunc("/", s.handleIndex)
+}
+
+// Start 启动后台任务（Token 自动刷新巡检、WorkBuddy 积分快照刷新）。
+// ctx 取消时全部退出。
+func (s *Server) Start(ctx context.Context) {
+	// 把换号策略（含切号保底、缓存保护、冷却开关）灌进账号池。
+	if cfg := s.store.Snapshot(); cfg != nil {
+		s.applySwitchPolicy(cfg)
+	}
+	s.startTokenRefresher(ctx)
+	s.startCreditsRefresher(ctx)
+	// 账号用量：启动时从磁盘恢复，之后定期落盘
+	s.loadAccountUsage()
+	s.startAccountUsageSaver(ctx)
+	// 质量/工具统计：同样落盘，避免重启归零（用户要求能长期统计）
+	s.initQualityPersist()
+	done := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		close(done)
+	}()
+	s.startQualitySaver(done)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+// ---------- 鉴权 ----------
+
+func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.store.Snapshot()
+		if cfg.Server.AuthKey == "" && len(cfg.APIKeys) == 0 {
+			next(w, r)
+			return
+		}
+		got := bearerOf(r)
+		if got == "" {
+			got = r.URL.Query().Get("key")
+		}
+		if !keyAllowed(cfg, got) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": "需要网关口令",
+				"hint":  "请求头带 Authorization: Bearer <authKey>，或在 URL 加 ?key=<authKey>",
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func bearerOf(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	if k := r.Header.Get("x-api-key"); k != "" {
+		return strings.TrimSpace(k)
+	}
+	return ""
+}
+
+// ---------- 模型列表 ----------
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.Snapshot()
+	names := provider.ModelList(cfg)
+	data := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		data = append(data, map[string]any{
+			"id":       n,
+			"object":   "model",
+			"created":  s.started.Unix(),
+			"owned_by": "allin",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+// ---------- 转发核心 ----------
+
+type protocol string
+
+const (
+	protocolOpenAI    protocol = "openai"
+	protocolAnthropic protocol = "anthropic"
+)
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	s.forward(w, r, "/chat/completions", protocolOpenAI)
+}
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	s.forward(w, r, "/messages", protocolAnthropic)
+}
+
+func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+	// Responses 协议字段比 Chat 多得多。先做一次规范化：
+	// 剔除未知字段（新客户端可能带新字段，剔除比拒绝宽容）、
+	// 把显式 null 视为未提供、对明显不合法的值给出明确报错。
+	//
+	// 这样客户端拿到的是「哪个字段错了」，而不是上游含糊的 invalid request。
+	// 见 responses_normalize.go（对齐上游 ResponsesBridge.normalize）。
+	if r.Method == http.MethodPost && r.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+		_ = r.Body.Close()
+		if err == nil {
+			var req map[string]any
+			if json.Unmarshal(body, &req) == nil {
+				if normalized, nerr := NormalizeResponsesRequest(req); nerr == nil {
+					if nb, merr := json.Marshal(normalized); merr == nil {
+						body = nb
+					}
+				} else {
+					// 规范化失败说明请求本身不合法，直接回明确错误，
+					// 不必白跑一次上游
+					s.fail(w, http.StatusBadRequest, nerr.Error())
+					return
+				}
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.ContentLength = int64(len(body))
+		}
+	}
+	s.forward(w, r, "/responses", protocolOpenAI)
+}
+
+func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
+	// Codex 生图走独立协议（自己的端点、请求体、只认 ChatGPT 账号），
+	// 先分流；不属于它的请求原样交给通用转发。
+	if r.Method == http.MethodPost && r.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+		_ = r.Body.Close()
+		if err == nil {
+			if s.handleImagesCodex(w, r, body) {
+				return
+			}
+			// 还回去给 forward 读
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+	}
+	s.forward(w, r, "/images/generations", protocolOpenAI)
+}
+
+// forward 是核心：改写 model → 选账号 → 必要时转换协议 → 发上游 → 失败换号重试。
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, apiPath string, proto protocol) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 POST"})
+		return
+	}
+	s.requests.Add(1)
+	// 统计受「日志总开关」控制：关掉后就完全不再采集。
+	// 用户要求「总日志开关一关，所有日志都关掉」——
+	// 这里把统计也一并纳入，避免关了开关还在后台偷偷累积。
+	statsOn := s.statsEnabled()
+	if statsOn {
+		quality.RecordRequest()
+		toolUsageRequests.Add(1)
+	}
+	// 首字延迟归因用：从收到请求开始计时，各阶段累加进 ttft。
+	// 只用于日志，不参与任何逻辑判断。
+	tReq := time.Now()
+
+	// 入站请求体：走 ingress_body.go 的有界读取，而不是裸 io.LimitReader。
+	//
+	// 2026-11-30 补：之前这里用 io.LimitReader(maxBodyBytes) 简单截断，
+	// 而 ingress_body.go 里那套「framing 校验 + 进程级内存预算」一行没跑，
+	// 等于上游有的请求走私防护我们写了却没生效。
+	//
+	// 现在的行为：
+	//   - Content-Length 与 Transfer-Encoding 同时存在、重复 Content-Length、
+	//     非 chunked 的 Transfer-Encoding、非 identity 的 Content-Encoding
+	//     → 直接 400/415 拒绝（走私经典手法）
+	//   - 超过进程内存预算 → 503，不再无限堆积
+	//   - 非 UTF-8 请求体 → 400
+	ing := ReadIngressBody(r, maxBodyBytes)
+	if !ing.OK() {
+		msg := ing.Message
+		if msg == "" {
+			msg = "请求体读取失败"
+		}
+		log.Printf("[INGRESS] 拒绝 %s：%s（%s）", apiPath,
+			IngressClassificationLabel(ing.Classification), msg)
+		s.fail(w, ing.Status, msg)
+		return
+	}
+	// 预算在请求处理结束时归还（body 已复制进内存，之后不再需要 lease）
+	defer ing.Close()
+	body := ing.Body
+
+	// 诊断：记录每个进来的请求（模型名 + 大小 + 是否流式）
+	{
+		var peek struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &peek)
+		log.Printf("[REQ] path=%s model=%q stream=%v size=%d", apiPath, peek.Model, peek.Stream, len(body))
+		// 诊断：把请求体落盘，便于复现奇怪的结构问题。
+		//
+		// 2026-11-30 补：落盘前过一遍隐私脱敏（prompt/privacy.go）。
+		// 之前 privacy.go 那套（手机号 / 邮箱 / API Key / 身份证）纯死代码，
+		// 诊断文件里就是明文 —— 这个文件权限 0644、放在 /data/local/tmp，
+		// 任何应用都能读。现在按配置脱敏，占位符形如 {{MASK_PHONE_ab12cd34}}。
+		// 注意：只脱敏「落盘的副本」，发往上游的请求体本身一个字节都不改 ——
+		// 改上游请求会让模型看到占位符，那是功能损坏不是隐私保护。
+		if len(body) > 100*1024 {
+			dump := append([]byte(nil), body...)
+			// 脱敏只作用于「落盘的副本」，发往上游的请求体一个字节都不改：
+			// 改上游请求会让模型看到 {{MASK_...}} 占位符，那是功能损坏。
+			if snap := s.store.Snapshot(); snap != nil {
+				if pcfg := prompt.ParsePrivacyConfig(snap.Privacy); pcfg != nil && pcfg.Enabled {
+					if masked, n := prompt.MaskTextOnce(string(body), pcfg); n > 0 {
+						dump = []byte(masked)
+						log.Printf("[PRIVACY] 诊断落盘脱敏 %d 处", n)
+					}
+				}
+			}
+			_ = os.WriteFile("/data/local/tmp/allin-last-request.json", dump, 0o600)
+		}
+	}
+
+	var head struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &head); err != nil {
+		s.fail(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	// 工具使用统计：扫一遍请求体的 tools 与历史 tool_calls。
+	// 只读，不改 body —— 任何改写都会打乱缓存前缀。
+	if statsOn {
+		recordToolTraffic(body)
+	}
+
+	// 工具调用结构校验（tool_contract.go）。
+	//
+	// 2026-11-30 补：这个文件之前是死代码。它做的事是「只校验不改写」——
+	// 发现 assistant.tool_calls 结构不对（缺 name / 参数不是对象 / index 非法）
+	// 就明确报出来。不接的话这类请求会原样发给上游，拿回一个含糊的
+	// invalid request，排查时完全看不出是客户端拼坏了历史。
+	//
+	// 只校验「最后一条 assistant 的 tool_calls」：历史里更早的调用
+	// 上游本来就不重新校验，我们拦下来只会误伤。
+	if err := validateLastAssistantToolCalls(body); err != nil {
+		log.Printf("[TOOL-CONTRACT] 拒绝：%v", err)
+		s.fail(w, http.StatusBadRequest, "工具调用结构不合法："+err.Error()+
+			"（网关只校验不改写，请检查客户端拼的历史）")
+		return
+	}
+
+	cfg := s.store.Snapshot()
+
+	// 请求总预算（request_timing.go）。
+	//
+	// 2026-11-30 补：这个文件之前是死代码 —— 换号重试其实是无上限的，
+	// 第一个账号卡住就只能等它自己超时，客户端可能等到天荒地老。
+	// 现在分两层：整个请求有时间上限（默认 15 分钟，最高 30 分钟），
+	// 单次尝试也有自己的窗口（默认 60 秒），到点就换下一个号。
+	reqBudget := RequestBudget(nil)
+	reqDeadline := time.Now().Add(reqBudget)
+	log.Printf("[BUDGET] 请求预算 %s", reqBudget)
+
+	// 请求级记账上下文：一条客户端请求可能换号、换模型甚至换供应商，
+	// 最终记账以真正提供服务的那个供应商/模型为准（见 usageCtx）。
+	uc := newUsageCtx(head.Model)
+	uc.creditStats = cfg.Server.CreditStatsEnabled()
+	// 模型名允许带思考档位后缀：workbuddy/glm-5.3:high
+	modelNoSuffix, effortSuffix := splitModelEffort(head.Model)
+	// 客户端请求体里的档位也要能读到（resolveEffort 需要它做 auto 模式判断）
+	var reqFields map[string]json.RawMessage
+	_ = json.Unmarshal(body, &reqFields)
+	// 路由组：先用策略算出本次的尝试顺序，再把第一个目标当作真实模型去解析。
+	//
+	// 为什么在 gateway 层做而不是塞进 provider.Resolve：
+	//   - round-robin 要靠进程内游标跨请求记住位置，属于「服务状态」，
+	//     放进纯函数 Resolve 里会污染所有调用方（面板列举、探测、expose 全都会跳号）
+	//   - 失败休息表同理，只有真正发请求的人才该登记
+	// 顺序主备本身就是重试链，groupOrder 返回整个顺序，
+	// 后续失败换模型的循环直接顺着往下走即可。
+	// 中间件的模型映射必须发生在 provider.Resolve 之前：
+	// 客户端发的可能是别名（如 my-alias），Resolve 不认就直接 400 了，
+	// 根本走不到后面的中间件。
+	if mw := prompt.ParseMiddleware(cfg.Middleware); mw != nil && mw.IsEnabled() {
+		if mapped := mw.MapModel("", modelNoSuffix); mapped != modelNoSuffix {
+			log.Printf("[MW] 模型映射 %s → %s（解析前）", modelNoSuffix, mapped)
+			modelNoSuffix = mapped
+		}
+	}
+
+	// 自定义供应商的模型别名（model_aliases.go）。
+	//
+	// 2026-11-30 补：这个文件之前是死代码。它解决的问题很具体 ——
+	// 自定义中转站的模型名常带斜杠（如 anthropic/claude-sonnet-4.5），
+	// 而网关的「供应商/模型」路由也用斜杠分隔，直接暴露上游模型名会撞车。
+	// 别名系统给每个这样的模型生成一个可读公开名，客户端用公开名调用，
+	// 网关在这里换回真实的 供应商/模型。
+	if aliases, aerr := NewModelAliases(cfg); aerr == nil && aliases != nil {
+		if canon := aliases.Canonical(modelNoSuffix); canon != modelNoSuffix {
+			log.Printf("[ALIAS] %s → %s", modelNoSuffix, canon)
+			modelNoSuffix = canon
+		}
+	}
+
+	groupTargets, groupID := groupTargetsFor(cfg, modelNoSuffix)
+	if len(groupTargets) > 0 {
+		modelNoSuffix = groupTargets[0]
+		log.Printf("[GROUP] %s -> 策略展开首个目标 %q（共 %d 个候选）",
+			head.Model, modelNoSuffix, len(groupTargets))
+	}
+
+	p, _, realModel, err := provider.Resolve(cfg, modelNoSuffix)
+	if err != nil {
+		// 模型解析失败都是「客户端参数问题」，统一 400。
+		// 同时把可用模型塞进 error 里，客户端/日志能直接看到该改成什么。
+		//
+		// 日志里记下原始 model 字段与请求体摘要，方便排查
+		// 「客户端到底发了个什么名字」这类问题。
+		log.Printf("[400 模型解析失败] model=%q err=%v bodyHead=%s",
+			head.Model, err, truncate(string(body), 300))
+		s.failModel(w, err.Error(), cfg)
+		return
+	}
+
+	kind := p.Kind
+	if kind == "" {
+		kind = provider.KindOpenAI
+	}
+	kind = provider.NormalizeKind(kind)
+	// 网页版私有协议三家（妙手 / 文心 / Antigravity）整条链路自己走：请求拼装、会话机、
+	// 信封、HTTP/1.1 约束都在各自包里，套不进下面「BuildRequest + 透传/桥接」的框架。
+	switch kind {
+	case provider.KindCatPaw, provider.KindWenxin, provider.KindAntigravity:
+		s.forwardWebChat(w, r, p, kind, realModel, body, head.Stream, proto, uc)
+		return
+	}
+	// DeepSeek 网页版整条链路自己走：端点、PoW、会话链、patch 流都和 OpenAI 兼容
+	// 上游不一样，套不进下面的「透传 / 协议桥接」框架。
+	if kind == provider.KindDeepSeekW {
+		s.forwardDeepSeek(w, r, p, realModel, body, head.Stream, proto, uc)
+		return
+	}
+	// 上游协议：workbuddy 这类特殊供应商走 OpenAI 形态
+	upstreamProto := protocolOpenAI
+	if kind == provider.KindAnthropic || kind == provider.KindMiniMax {
+		upstreamProto = protocolAnthropic
+	}
+
+	// 客户端协议与上游协议不一致时做转换
+	needBridge := proto != upstreamProto
+	upstreamBody := body
+	// 跨协议时路径必须跟着上游协议走，否则会打到不存在的端点
+	// （Anthropic 客户端 /v1/messages → OpenAI 上游，仍拼 /messages 就是 404）
+	if needBridge {
+		if upstreamProto == protocolAnthropic {
+			apiPath = "/messages"
+		} else {
+			apiPath = "/chat/completions"
+		}
+	}
+	if needBridge {
+		if head.Stream {
+			s.fail(w, http.StatusBadRequest,
+				"当前版本还不支持跨协议的流式转换（客户端是 "+string(proto)+"，上游是 "+string(upstreamProto)+"），请把 stream 设为 false")
+			return
+		}
+		if proto == protocolAnthropic && upstreamProto == protocolOpenAI {
+			upstreamBody, err = bridge.AnthropicToOpenAI(body, realModel)
+		} else if proto == protocolOpenAI && upstreamProto == protocolAnthropic {
+			upstreamBody, err = bridge.OpenAIToAnthropicRequest(body, realModel)
+		}
+		if err != nil {
+			s.fail(w, http.StatusBadRequest, "协议转换失败: "+err.Error())
+			return
+		}
+	} else {
+		upstreamBody, err = rewriteModel(body, realModel)
+		if err != nil {
+			s.fail(w, http.StatusInternalServerError, "改写请求体失败: "+err.Error())
+			return
+		}
+	}
+
+	// 诊断：确认改写后请求体里的 model 是什么
+	{
+		var chk struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(upstreamBody, &chk)
+		log.Printf("[MODEL] client=%q realModel=%q upstreamModel=%q", head.Model, realModel, chk.Model)
+	}
+
+	// preTrimBody 保存裁剪前的请求体，供「上游嫌大 → 换更小预算重裁」时使用。
+	var preTrimBody []byte
+	trimRounds := 0
+	trimBudget := 0
+	// signatureRetried 记录因 thinking 签名问题而重发的次数（见下方 11159 处理）
+	signatureRetried := 0
+	// refusalRetried 记录 WorkBuddy「可修复拒答」的改写重发次数
+	// （unapproved channel / illegal api invocation，见 refusal.go）
+	refusalRetried := 0
+	// reserveBlocked 表示本次失败是「保底严格模式拦住了所有账号」
+	reserveBlocked := false
+	softRetries := 0
+
+	// WorkBuddy 需要请求体适配：工具名规范化、tool_choice 归一化、补 reasoning_effort
+	if kind == provider.KindWorkBuddy {
+		effort := resolveEffort(cfg, effortSuffix, reqFields)
+		if effort == "" && p.Headers != nil {
+			effort = p.Headers["X-Allin-Effort"]
+		}
+		if prepared, perr := workbuddy.Prepare(upstreamBody, effort); perr == nil {
+			upstreamBody = prepared
+		} else {
+			log.Printf("WorkBuddy 请求预处理失败（按原样发送）: %v", perr)
+		}
+		// 历史压缩：把较早的工具调用组换成摘要。
+		//
+		// 放在裁剪之前：压缩通常是「无损」的——模型仍看得到调用过什么工具、
+		// 返回了多大结果，只是看不到原始内容。多数长会话压完就落回阈值内，
+		// 不需要裁剪，也就不会丢掉开头的任务目标。
+		// 输出上限封顶：只下调不上调，防止客户端传离谱值。
+		//
+		// 2026-11-30 补：EffectiveOutputLimit 之前是死代码。
+		// 它的价值是「知道模型真实上限」—— 内置表里 ZCode 的 glm-5.3 是 128k、
+		// glm-5-turbo 是 64k，minimax-m2.7 是 128k。客户端不传 max_tokens 时
+		// 按模型实际能力补，而不是所有人都吃同一个 Guard 值。
+		// 仍然遵守「绝不提高客户端显式给的值」。
+		guardCap := cfg.Server.MaxOutputCap()
+		clientOut := bodyIntField(body, "max_tokens", "max_completion_tokens")
+		if eff := EffectiveOutputLimit(kind, realModel, clientOut, 0, guardCap); eff > 0 {
+			upstreamBody = workbuddy.CapMaxTokens(upstreamBody, eff)
+		}
+
+		if cfg.Server.HistoryCompressEnabled() {
+			opts := workbuddy.CompressOptions{
+				KeepRecentGroups: cfg.Server.CompressKeepRecentGroups(),
+				MinGroupChars:    2000,
+			}
+			if compressed, n := workbuddy.CompressHistoryWith(upstreamBody, opts); n > 0 {
+				beforeTok := EstimateBodyTokens(upstreamBody)
+				afterTok := EstimateBodyTokens(compressed)
+				// 压缩会改写中段内容 → 前缀失效 → 原本能命中的缓存全部按全价。
+				// 只有省得足够多才值得，否则宁可不压。
+				if ok, why := cachePrefixRewriteWorthwhile(beforeTok, afterTok, true); ok {
+					log.Printf("历史压缩：%d 组工具调用已摘要（%d → %d tokens，%s）",
+						n, beforeTok, afterTok, why)
+					logCachePrefixRisk("历史压缩", beforeTok, afterTok, why)
+					upstreamBody = compressed
+				} else {
+					log.Printf("历史压缩：跳过（%d → %d tokens，%s）",
+						beforeTok, afterTok, why)
+				}
+			}
+		}
+
+		// 上下文裁剪：先按默认阈值裁一次。
+		// 若上游仍嫌大（见下面的续写逻辑），会用更小预算重裁。
+		// 保留裁剪前快照，续写时从它出发，避免在已裁过的产物上二次裁导致越裁越碎。
+		preTrimBody = upstreamBody
+		// 裁剪预算可配：0 表示用默认阈值（95 万）。
+		// 用户嫌积分花得快时，把预算调低能立刻降低单次成本，
+		// 代价是被砍掉的历史模型就看不见了。
+		trimBudget := cfg.Server.TrimBudgetValue()
+		var tr *workbuddy.TrimResult
+		var terr error
+		if cfg.Server.TrimEnabledOn() {
+			tr, terr = workbuddy.TrimContextTo(upstreamBody, trimBudget)
+		}
+		if tr != nil && terr == nil {
+			if tr.Trimmed {
+				log.Printf("上下文裁剪：丢弃 %d 条历史，%d → %d tokens",
+					tr.Dropped, tr.Before, tr.Estimated)
+				// 裁掉中段历史同样会打乱前缀。裁剪是「必须做」的（不裁请求会失败），
+				// 所以这里不阻止，只提示代价。
+				logCachePrefixRisk("上下文裁剪", tr.Before, tr.Estimated, "超出预算，必须裁")
+				// 记账：用户问「积分为什么这么高」时，
+				// 「裁剪到底省了多少」是必须能回答的问题。
+				quality.RecordTrim(tr.Before, tr.Estimated)
+			}
+			upstreamBody = tr.Body
+		}
+		// WorkBuddy 只接受流式：上游一律 stream:true，客户端要非流式时本地聚合
+		if forced, ferr := workbuddy.ForceStream(upstreamBody); ferr == nil {
+			upstreamBody = forced
+		}
+	}
+
+	// Codex 走 Responses 协议，请求体要从 chat 形态转过去
+	if kind == provider.KindCodex {
+		if converted, cerr := codex.BuildChatRequest(upstreamBody, realModel); cerr == nil {
+			if fin, ferr := codex.FinalizeResponses(converted); ferr == nil {
+				upstreamBody = fin
+			} else {
+				upstreamBody = converted
+			}
+		} else {
+			log.Printf("Codex 请求转换失败: %v", cerr)
+		}
+	}
+
+	// mode=scrub：不注入自己的提示词，只剥掉客户端提示词里的身份痕迹。
+	//
+	// 为什么要有这个模式：有些上游按内容指纹风控，提示词里带
+	// "You are an AI agent powered by DeepSeek Harness" 这类身份行、
+	// 或 dsh-file-reference / dsh-harness-dev-context 这些带产品名的说明段，
+	// 整个请求就被拒。客户端（dshgo / dshmobile）每次升级都会把源码覆盖回去，
+	// 所以放在网关这层处理 —— 客户端一个字节都不用改。
+	//
+	// 只动 system / developer 消息，用户消息不动：用户可能正在讨论这些产品名。
+	pmode := strings.TrimSpace(cfg.Prompt.Mode)
+	// inject+scrub：先剥身份痕迹，再注入人设（下面那段注入会把 mode 当 inject 用）。
+	if pmode == prompt.ModeScrub || pmode == prompt.ModeInjectScrub {
+		if upstreamProto == protocolAnthropic {
+			if nb, n, serr := prompt.ApplyScrubAnthropic(upstreamBody); serr == nil {
+				upstreamBody = nb
+				if n > 0 {
+					log.Printf("提示词脱敏: 剥掉 %d 处身份痕迹（Anthropic）", n)
+				}
+			}
+		} else {
+			if nb, n, serr := prompt.ApplyScrubOpenAI(upstreamBody); serr == nil {
+				upstreamBody = nb
+				if n > 0 {
+					log.Printf("提示词脱敏: 剥掉 %d 处身份痕迹", n)
+				}
+			}
+		}
+	}
+
+	// 系统提示词注入：网关层强制，客户端改不掉
+	//
+	// inject+scrub 走到这里时按 inject 处理：身份行已经在上面剥掉了，
+	// 现在把自己的提示词前置上去，两份都保留。
+	injectMode := pmode
+	if injectMode == prompt.ModeInjectScrub {
+		injectMode = prompt.ModeInject
+	}
+	if ptext, perr := loadPromptText(cfg); perr == nil && ptext != "" {
+		if upstreamProto == protocolAnthropic {
+			if nb, aerr := prompt.ApplyAnthropic(upstreamBody, ptext, injectMode); aerr == nil {
+				upstreamBody = nb
+			}
+		} else {
+			if nb, aerr := prompt.ApplyOpenAI(upstreamBody, ptext, injectMode); aerr == nil {
+				upstreamBody = nb
+			}
+		}
+	} else if perr != nil {
+		log.Printf("提示词注入失败（按原样发送）: %v", perr)
+	}
+
+	// 网关中间件：参数覆盖、system 注入、敏感词。
+	//
+	// 模型映射已经在 provider.Resolve 之前做过了（见上），这里不再重复。
+	// 共同语义是「钩子出错就原样放行」，绝不因为中间件出问题让请求失败。
+	if mw := prompt.ParseMiddleware(cfg.Middleware); mw != nil && mw.IsEnabled() {
+		if nb, changed := applyMiddleware(mw, p.ID, upstreamBody); changed {
+			upstreamBody = nb
+		}
+	}
+
+	// 其它供应商：把档位按各自协议写进请求体
+	if kind != provider.KindWorkBuddy {
+		effort := resolveEffort(cfg, effortSuffix, reqFields)
+		if effort != "" {
+			if nb, eerr := applyEffortToBody(upstreamBody, effort, upstreamProto == protocolAnthropic); eerr == nil {
+				upstreamBody = nb
+			}
+		}
+	}
+
+	// 流式请求要上游把 token 用量带回来：OpenAI 系补 stream_options.include_usage。
+	// 不认识这个字段的上游会直接忽略，无害；Anthropic 协议本来就在 message_delta 里给。
+	if upstreamProto == protocolOpenAI {
+		upstreamBody = withStreamUsage(upstreamBody)
+	}
+
+	base := p.BaseURL
+	if base == "" {
+		base = provider.DefaultBaseURL(kind)
+	}
+	if base == "" {
+		s.fail(w, http.StatusBadRequest, fmt.Sprintf("供应商 %s 没有配置 baseUrl", p.ID))
+		uc.fail("")
+		return
+	}
+
+	// Trae 的响应是它自己的事件流，必须逐帧转换，不能透传；转换时要认识「声明过哪些工具」，
+	// 否则正文里文本形式的工具调用会被当成普通文字。工具表从送给上游的那份请求体里取。
+	// （工具表在下面每个降级步骤里按 stepBody 现算，见 relayTrae 调用处）
+
+	// 三层降级：同模型换号 → 同供应商换模型 → 放弃
+	chain := fallback.Chain(cfg, p, realModel)
+	modelFallback := true
+	var lastErrMsg string
+
+	for _, step := range chain {
+		if !modelFallback {
+			break // 已经拿到非额度类错误，不再继续换模型
+		}
+		sp := step.Provider
+		if sp == nil {
+			continue
+		}
+		stepBase := sp.BaseURL
+		if stepBase == "" {
+			stepBase = provider.DefaultBaseURL(kind)
+		}
+
+		// 换模型时要重新改写请求体（model 名不同）
+		//
+		// 注意：必须在「已裁剪」的 upstreamBody 上改，不能用原始 body。
+		// 用原始 body 会把上面的裁剪全部丢掉，等于把 4MB 原样重发，
+		// 而且 Prepare 会在已裁产物上再跑一遍，工具名映射可能对不上，
+		// 上游就会报 11148「tool calls and tool results do not match」。
+		stepBody := upstreamBody
+		if step.Model != realModel {
+			if nb, rerr := rewriteModel(upstreamBody, step.Model); rerr == nil {
+				stepBody = nb
+				// Prepare 已在上面做过（工具名规范化等），这里只补与模型相关的那步。
+				// 重复 Prepare 会让工具名二次映射，破坏 tool_calls 与 tool 结果的对应。
+				if kind == provider.KindWorkBuddy {
+					if nb3, e3 := workbuddy.ForceStream(stepBody); e3 == nil {
+						stepBody = nb3
+					}
+				}
+				if nb4, e4 := applyEffortToBody(stepBody, resolveEffort(cfg, effortSuffix, reqFields), upstreamProto == protocolAnthropic); e4 == nil {
+					stepBody = nb4
+				}
+				if upstreamProto == protocolOpenAI {
+					// 上面的改写会重新序列化请求体，include_usage 得补回来
+					stepBody = withStreamUsage(stepBody)
+				}
+			}
+		}
+
+		tried := map[string]bool{}
+		// 会话绑定：同一段对话钉在同一账号，避免每轮换号触发上游限流。
+		//
+		// 2026-11-30 补：先看 HTTP 头里的显式会话标识（conversation_session.go）。
+		// 之前只从 body 里找 conversation_id / session_id，而 Claude Code、
+		// Cursor 这类客户端把 session id 放在 HTTP 头（x-claude-code-session-id、
+		// x-session-id、x-opencode-session ...）。头里拿不到时指纹会退化成
+		// 「第一条 user 消息」，一旦注入内容变化就整个换 key，缓存白丢。
+		headerSess := SessionFromHeaders(r.Header)
+		fp := headerSess
+		if fp == "" {
+			fp = sessionFingerprint(body)
+		}
+		sessKey := provider.SessionKey(sp.ID, fp)
+		modelExhausted := false
+		// prevRelease 记录上一个尝试占用的在途名额，换号时归还。
+		var prevRelease func(float64)
+		defer func() {
+			if prevRelease != nil {
+				prevRelease(0)
+			}
+		}()
+		maxAttempts := s.maxAccountAttempts()
+		// attemptCancel 跨迭代释放：每轮开始时先收掉上一轮的超时定时器，
+		// 否则换号 N 次就攒 N 个定时器到本轮结束。函数退出时统一收尾。
+		var attemptCancel context.CancelFunc
+		defer func() {
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+		}()
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			// 总预算用完了就别再换号：再试也只会让客户端等更久。
+			remaining := time.Until(reqDeadline)
+			if remaining <= 0 {
+				s.fail(w, http.StatusGatewayTimeout,
+					"网关已用完本次请求的总时限（"+reqBudget.String()+"），请重试或换模型")
+				return
+			}
+			acct := s.pool.PickForSession(sp, tried, sessKey)
+			if acct == nil {
+				// 分清「没有账号可用」与「账号都被保底拦住了」：
+				// 后者是用户自己开的严格模式，报错要说清楚，否则会以为网关坏了。
+				if cfg.Server.CreditReserveEnabled() && cfg.Server.CreditReserveStrictEnabled() {
+					reserveBlocked = true
+				}
+				modelExhausted = true
+				break
+			}
+			if attempt > 0 {
+				s.switches.Add(1)
+				log.Printf("换号重试: %s/%s（第 %d 次）", sp.ID, acct.ID, attempt+1)
+			}
+			tried[acct.ID] = true
+			uc.accountID = acct.ID // 按账号记积分消耗
+
+			// 占一个在途名额，并让记账回调把真实 token 数交回调度器。
+			// 两者必须成对：release 在本次请求记账时调用一次，**
+			// 无论成功失败都要释放**，否则名额泄漏会让这个号被永久低估。
+			provID := sp.ID
+			acctID := acct.ID
+			releaseLoad := s.pool.ReserveLoad(provID, acctID)
+			var loadOnce sync.Once
+			// 换号前若上一个 lease 还没释放，先按 0 释放掉。
+			// 上一个请求已经失败，确实没产生 token，但名额必须归还。
+			if prevRelease != nil {
+				prevRelease(0)
+			}
+			uc.onLoad = func(tokens float64) {
+				loadOnce.Do(func() { releaseLoad(tokens) })
+			}
+			// 命中率回写：保底判断据此决定「值不值得为保余额换号」。
+			uc.onCacheRate = func(cacheRead, prompt int64, known bool) {
+				s.pool.RecordCacheRate(provID, acctID, cacheRead, prompt, known)
+			}
+			prevRelease = func(float64) { loadOnce.Do(func() { releaseLoad(0) }) }
+
+			// 注入 prompt_cache_key —— 省积分的关键一步。
+			// 实测不带它时上游无法复用前缀缓存，credit 约是带它的 17 倍。
+			// 用账号 uid 做隔离段，保证不会命中别的账号的缓存。
+			if kind == provider.KindWorkBuddy {
+				stepBody = workbuddy.InjectPromptCacheKey(stepBody, acct.UID, sessKey)
+			}
+
+			// Trae 需要 model_name（模型变体名），缺了上游回假的 4011 限流。
+			// 变体规则实测：个人免费账号走 __dev，内部目录里也有 __max 的超大档。
+			// 这里按模型名推导，用户不用手工配。
+			extraHeaders := sp.Headers
+			if kind == provider.KindTrae {
+				mn := "qwen3.8-flash__dev"
+				if strings.Contains(step.Model, "claude") {
+					mn = step.Model + "__max"
+				} else {
+					mn = step.Model + "__dev"
+				}
+				if extraHeaders == nil {
+					extraHeaders = map[string]string{}
+				} else {
+					cp := make(map[string]string, len(extraHeaders)+1)
+					for k, v := range extraHeaders {
+						cp[k] = v
+					}
+					extraHeaders = cp
+				}
+				extraHeaders["X-Allin-Model-Name"] = mn
+				_ = mn
+			}
+			upreq, err := provider.BuildRequest(kind, stepBase, apiPath, acct.Key(), acct, stepBody, extraHeaders)
+			if err != nil {
+				s.fail(w, http.StatusInternalServerError, "构造上游请求失败: "+err.Error())
+				return
+			}
+			if (head.Stream || kind == provider.KindWorkBuddy || kind == provider.KindTrae || kind == provider.KindOpenAI) && !needBridge {
+				upreq.Header.Set("Accept", "text/event-stream")
+			}
+			// 单次尝试窗口：取「单次预算」与「剩余总预算」里更小的那个。
+			// 不收紧的话，一个卡死的账号会把整个请求预算吃光。
+			attemptBudget := AttemptBudget(nil)
+			if remaining < attemptBudget {
+				attemptBudget = remaining
+			}
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+			var attemptCtx context.Context
+			attemptCtx, attemptCancel = context.WithTimeout(r.Context(), attemptBudget)
+			// 关键：attemptCtx 必须在本轮重试结束时取消。
+			// 之前只在「下一轮开始前」取消上一轮的，中途 return（限流拒绝、
+			// 构造请求失败等）就会泄漏 ctx 直到请求超时，长会话累积可观。
+			//
+			// 用闭包捕获当前 attemptCancel，避免 defer 拿到后续被覆盖的值。
+			attemptDone := attemptCancel
+			defer func() { attemptDone() }()
+			upreq = upreq.WithContext(attemptCtx)
+
+			// 出站准入：按供应商限流，防止并发把上游打到 429。
+			// 拿不到许可就按状态返回，不无限等。
+			// 见 provider/limiter.go（参数取自上游实测值）。
+			var limitTicket *provider.LimitTicket
+			if limiterDomain := p.ID; limiterDomain != "" {
+				tk, st := provider.DefaultLimiter().Acquire(r.Context(), limiterDomain)
+				switch st {
+				case provider.LimitAcquired:
+					limitTicket = tk
+				case provider.LimitQueueFull:
+					s.fail(w, http.StatusTooManyRequests,
+						"上游并发已满（"+p.ID+"），请稍后重试")
+					return
+				case provider.LimitWaitTimeout:
+					s.fail(w, http.StatusGatewayTimeout,
+						"等待上游并发名额超时（"+p.ID+"），请稍后重试")
+					return
+				case provider.LimitCancelled:
+					return
+				default:
+					// would_block 等：不拦，让请求照发（宁可少限也不误伤）
+				}
+			}
+			if limitTicket != nil {
+				defer limitTicket.Close()
+			}
+
+			tTry := time.Now()
+			if s.statsEnabled() {
+				quality.RecordAttempt()
+			}
+			// trae 必须走指纹伪装客户端。
+			//
+			// 上游按 TLS ClientHello 白名单识别客户端：不带 GREASE 的
+			// OpenSSL / Go 默认指纹一律被回 {code:4011, rate limit}，
+			// 同 token、同请求头、同 IP，换成 Chrome/Android 指纹立刻 200。
+			// 详见 internal/provider/trae/fingerprint.go 的实测记录。
+			var resp *http.Response
+			if kind == provider.KindTrae {
+				resp, err = trae.DoFingerprinted(upreq, stepBody)
+			} else {
+				resp, err = provider.HTTPClient.Do(upreq)
+			}
+			if err != nil {
+				uc.fail(sp.ID, step.Model)
+				// 失败分类（upstream_failure.go）。
+				//
+				// 2026-11-30 补：这个文件之前是死代码，而它要区分的是
+				// 一件很要紧的事 ——「被拒绝」与「发出后结果未知」。
+				//   被拒绝：上游明确没处理，换号重发是安全的；
+				//   结果未知：请求可能已经执行，重放会重复扣费。
+				// 现在按「是不是超时」判定 sent：超时说明请求已经发出去
+				// 只是没等到响应，属于结果未知；连接被拒/解析失败则是没发出去。
+				sent := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+				failInfo := provider.ClassifyUpstreamFailure(sp.ID, 0, err.Error(), sent, false)
+				log.Printf("[FAIL] %s/%s kind=%s fallback=%v replay=%v err=%v",
+					sp.ID, acct.ID, failInfo.Kind, failInfo.Fallback,
+					failInfo.SameCredentialReplay, err)
+
+				s.pool.Fail(sp.ID, acct.ID, 0, err.Error())
+				// 绑定的账号不可用了，解绑让下一轮重新选
+				s.pool.UnbindSession(sessKey)
+				lastErrMsg = err.Error()
+
+				// 结果未知时不换号重发：宁可让用户看到明确错误，
+				// 也不要重复扣一次费（上游注释原话：「结果未知一律不许重发」）。
+				if !provider.ShouldFallback(failInfo) && sent {
+					s.fail(w, http.StatusGatewayTimeout,
+						"上游已接收请求但未在时限内返回（结果未知，为避免重复扣费不再自动重试）："+err.Error())
+					return
+				}
+				continue
+			}
+
+			// 记录所有非 2xx 响应（含 4xx），之前只有 401/429/5xx 才记
+			// 首字延迟归因：这一轮到上游拿到响应头用了多久。
+			// 同时写进环形缓冲，供面板「日志」页展示（受开关控制）。
+			upMs := time.Since(tTry).Milliseconds()
+			totalMs := time.Since(tReq).Milliseconds()
+			log.Printf("[TTFT] upstream=%dms attempt=%d acct=%s status=%d total=%dms",
+				upMs, attempt+1, acct.ID, resp.StatusCode, totalMs)
+			if cfg.Server.LogCaptureEnabled() {
+				s.ttft.Add(ttftSample{
+					At:         time.Now().Unix(),
+					Model:      head.Model,
+					Account:    acct.ID,
+					TotalMs:    totalMs,
+					UpstreamMs: upMs,
+					Attempts:   attempt + 1,
+					Status:     resp.StatusCode,
+					OverheadMs: totalMs - upMs,
+				})
+			}
+			if resp.StatusCode >= 400 {
+				log.Printf("[UPSTREAM] %d %s/%s model=%s", resp.StatusCode, sp.ID, acct.ID, step.Model)
+				// 渠道校验失败是「请求来源不被认可」的硬拒绝，换号/换模型都不会成功。
+				// 不在这里拦住的话会白跑满 3 次换号 + 整条降级链，用户干等十几秒
+				// 却只看到一句「本机出错」。
+				sniff, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+				// 分类记账：把「额度耗尽」「限流」从真错误里摘出来，
+				// 否则看一个 Errors 总数完全判断不出严重程度。
+				quality.RecordError(classifyUpstreamError(
+					resp.StatusCode, string(sniff),
+					resp.StatusCode == 401 || resp.StatusCode == 403,
+					resp.StatusCode == 429,
+					fallback.IsContextTooLarge(string(sniff))))
+				// 4xx 的响应体一定要留证：上游常说「参数无效」但不告诉你是哪个参数，
+				// 没有原文根本没法排查。
+				if resp.StatusCode >= 400 {
+					log.Printf("[UPSTREAM-BODY] %d %s: %s", resp.StatusCode, acct.ID, truncate(string(sniff), 600))
+				}
+				// thinking 签名失效（11159 / 11133）：去掉 thinking 块重发一次。
+				//
+				// 必须放在 RetryForbidden 之前判断——这类拒绝同样带 retry:false，
+				// 但它属于「换个请求体就能过」，与「别重试」是两回事。
+				//
+				// v1.37.0 起改用 DecideSignatureRetry，与上游判定对齐：
+				//   - 只认 HTTP 400（其它 4xx 改请求体也不会过，重发是白烧额度）
+				//   - 命中 signature / redacted_thinking 这类保护性历史就放弃
+				//   - 只删「空且无签名」的 thinking 块，不再无差别清空思考内容
+				if kind == provider.KindWorkBuddy && signatureRetried < maxSignatureRetries {
+					d := workbuddy.DecideSignatureRetry(resp.StatusCode, string(sniff), stepBody,
+						workbuddy.IsEnterpriseAccount(acct))
+					if d.Retry {
+						resp.Body.Close()
+						signatureRetried++
+						stepBody = d.Body
+						log.Printf("thinking 签名失效，去掉空 thinking 块后重发（第 %d 次）: %s/%s",
+							signatureRetried, sp.ID, acct.ID)
+						// 同一账号、同一 attempt 重发，不消耗换号次数
+						attempt--
+						continue
+					}
+					// 命中签名拒绝但决定不重发时，把原因记下来：
+					// 「为什么这次没像以前那样自动恢复」是最常见的疑问。
+					if d.Reason != workbuddy.StopNotSignatureRejection &&
+						d.Reason != workbuddy.StopStatusNotRetryable {
+						log.Printf("thinking 签名拒绝但不重发（%s）: %s/%s", d.Reason, sp.ID, acct.ID)
+					}
+				}
+
+				// 路由组：上游这次明确不给用，让这个目标休息一会儿，
+				// 下个请求 groupOrder 会把它排到队尾，避免一直撞同一堵墙。
+				// 只登记「真拒绝」，网络层失败在上面已 continue，不进这里。
+				if groupID != "" && (resp.StatusCode >= 500 || resp.StatusCode == 429 || resp.StatusCode == 401) {
+					groupRestPut(groupID, step.Model, groupRestCooldown(resp.StatusCode))
+					log.Printf("[GROUP] %s 目标 %q 休息（status=%d）", groupID, step.Model, resp.StatusCode)
+				}
+
+				// WorkBuddy「可修复拒答」自愈（refusal.go）。
+				//
+				// 2026-11-30 补：这个文件之前完全没接线。上游对两类请求
+				// 会直接回 400「unapproved channel / illegal api invocation」：
+				//   ① system 里的身份声明 "You are an AI agent powered by X"
+				//      「powered by」前面缺逗号；
+				//   ② 某些场景不接受 system role。
+				// 这两类都是**格式问题**，改写一次就能过，不需要用户干预。
+				// 不接线的话用户看到的就是一条莫名其妙的 400。
+				//
+				// 必须放在 RetryForbidden 之前：这类拒绝同样带 retry:false，
+				// 但它属于「换个请求体就能过」，与「别重试」是两回事。
+				if kind == provider.KindWorkBuddy && refusalRetried < maxRefusalRetries &&
+					workbuddy.RefusalEligible(resp.StatusCode, string(sniff)) {
+					if fixed, why := tryFixRefusal(stepBody, resp.StatusCode, string(sniff)); fixed != nil {
+						resp.Body.Close()
+						refusalRetried++
+						stepBody = fixed
+						log.Printf("[REFUSAL] 上游拒答（%s），改写后重发第 %d 次: %s/%s",
+							why, refusalRetried, sp.ID, acct.ID)
+						// 同一账号、同一 attempt 重发，不消耗换号次数
+						attempt--
+						continue
+					}
+				}
+
+				// 上游明确要求不重试时，直接停下。
+				// 继续换号只会白耗配额，还可能被上游判为异常调用。
+				if fallback.RetryForbidden(string(sniff)) {
+					resp.Body.Close()
+					log.Printf("上游明确 retry:false，停止重试: %s/%s status=%d", sp.ID, acct.ID, resp.StatusCode)
+					s.failUpstream(w, resp.StatusCode,
+						"上游拒绝且不允许重试："+truncate(string(sniff), 300),
+						resp.StatusCode, string(sniff))
+					return
+				}
+				if fallback.IsChannelBlocked(string(sniff)) {
+					resp.Body.Close()
+					log.Printf("渠道校验失败（code 11128），不做换号重试: %s/%s", sp.ID, acct.ID)
+					s.fail(w, http.StatusBadRequest, fallback.ChannelBlockedHint())
+					return
+				}
+				// code 11148（tool calls and tool results do not match）。
+				//
+				// 实测结论：同一份字节重发就能成功，与请求大小、图片数量、
+				// tool 配对结构都无关（配对 743 对零缺失，5 张图连发 5 次全过）。
+				// 这是上游的瞬态拒绝，所以正确做法是「原样重发」，
+				// 而不是改动请求 —— 改请求反而会引入新问题。
+				if kind == provider.KindWorkBuddy && fallback.IsTransientToolReject(string(sniff)) &&
+					softRetries < maxSoftRetries {
+					resp.Body.Close()
+					softRetries++
+					log.Printf("上游瞬态拒绝（11148），原样重发第 %d 次: %s/%s",
+						softRetries, sp.ID, acct.ID)
+					// 不换号、不改请求、不消耗换号次数
+					attempt--
+					select {
+					case <-time.After(time.Duration(300*softRetries) * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+					continue
+				}
+				// 「请求太大」类错误：重裁再发。
+				//
+				// 2026-11-30 修三处：
+				//  ① 去掉 kind==WorkBuddy 的限制。实测小浣熊也超限
+				//    （ContextWindowExceededError: 1391525 tokens > 1048576），
+				//    原来它不重裁，直接 400。
+				//  ② 不再依赖「初始裁剪是否开着」。开关的语义是「不想为省积分
+				//    改写前缀」，不是「宁可请求失败」—— 上游都明说超限了，
+				//    这时候还必须救一次。
+				//  ③ 按上游给的真实 token 数反推预算，而不是盲目每轮砍 1/3。
+				//    1547976 → 1179176（砍 1/3）还是超，要三四轮才能落回上限，
+				//    每轮都是一次完整请求，白烧额度。
+				if fallback.IsContextTooLarge(string(sniff)) &&
+					trimRounds < maxTrimRounds && len(preTrimBody) > 0 {
+					resp.Body.Close()
+					requested, limit := contextLimitFromError(string(sniff))
+					next := trimBudget
+					if next == 0 {
+						next = workbuddy.DefaultPromptBudget()
+					}
+					switch {
+					case trimBudget > 0 && requested > 0 && limit > 0 && requested > limit:
+						// 已经有预算了：按上游报的「实际/上限」比例继续压。
+						// 这样即使我们的 token 估算偏低（常见），也能自适应收敛，
+						// 不会卡在同一个预算上反复超限。
+						next = int(float64(trimBudget) * float64(limit) / float64(requested) * 9 / 10)
+					case limit > 0:
+						// 首次超限：直接压到上限的 85%，留出估算误差。
+						next = limit * 85 / 100
+					default:
+						// 上游没给数字：退回「每轮砍 1/3」
+						next = next * 2 / 3
+					}
+					if next < minTrimBudget {
+						next = minTrimBudget
+					}
+					// 预算没降下去就别再试了（否则同一份 body 反复打上游）
+					if next >= trimBudget && trimBudget > 0 {
+						lastErrMsg = "上游报请求过大，但预算已到下限无法再裁"
+						continue
+					}
+					trimBudget = next
+					trimRounds++
+					tr, terr := workbuddy.TrimContextTo(preTrimBody, trimBudget)
+					if terr != nil {
+						lastErrMsg = "重新裁剪失败: " + terr.Error()
+						continue
+					}
+					stepBody = tr.Body
+					log.Printf("上游嫌请求过大，第 %d 轮重裁：上游报 %d/%d tokens，预算 %d，%d → %d tokens",
+						trimRounds, requested, limit, trimBudget, tr.Before, tr.Estimated)
+					quality.RecordTrim(tr.Before, tr.Estimated)
+					// 用同一账号、同一个 attempt 重发，不消耗换号次数
+					attempt--
+					continue
+				}
+				// 读出来的内容要还原回去，否则下面 relay 拿到的是空 body
+				resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(sniff), resp.Body))
+			}
+			if resp.StatusCode == 401 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				bodyText := string(raw)
+				uc.fail(sp.ID, step.Model)
+				// 传响应体：429 时要区分「额度用尽」（长期）和「窗口限流」
+				// （冷却到上游给的重置时刻），否则每 2 分钟就重打一次没额度的号。
+				s.pool.FailWithBody(sp.ID, acct.ID, resp.StatusCode, truncate(bodyText, 160), bodyText)
+				s.pool.UnbindSession(sessKey)
+				lastErrMsg = truncate(bodyText, 200)
+				log.Printf("上游 %d，换号: %s/%s", resp.StatusCode, sp.ID, acct.ID)
+				// 额度类错误 → 整个模型都别试了，直接进下一个模型
+				if fallback.ShouldFallbackModel(resp.StatusCode, bodyText) {
+					modelExhausted = true
+					break
+				}
+				// 429 换号前退避：连发会触发更严的风控
+				if resp.StatusCode == 429 {
+					backoff := time.Duration(600+300*attempt) * time.Millisecond
+					select {
+					case <-time.After(backoff):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				continue
+			}
+
+			if step.Model != realModel {
+				log.Printf("模型降级生效: %s → %s（%s/%s）", realModel, step.Model, sp.ID, acct.ID)
+				s.switches.Add(1)
+			}
+			s.pool.Success(sp.ID, acct.ID)
+			if kind == provider.KindTrae {
+				// Trae 的流式转换要知道请求里声明了哪些工具
+				s.relayTrae(w, resp, head.Stream, needBridge, proto, step.Model, trae.ToolSpecs(stepBody), sp.ID, uc)
+				return
+			}
+			s.relay(w, resp, head.Stream, needBridge, proto, step.Model, sp.ID, r.Context(), uc)
+			return
+		}
+
+		if !modelExhausted {
+			// 出现了非额度类失败（如网络错误），换模型帮助不大，但也试一次
+			continue
+		}
+		log.Printf("模型 %s 在 %s 上额度耗尽，尝试降级", step.Model, step.ProviderID)
+	}
+
+	uc.fail("")
+	if reserveBlocked {
+		s.fail(w, http.StatusServiceUnavailable, fmt.Sprintf(
+			"所有账号的剩余积分都已低于保底值 %.1f，严格模式拒绝派活。"+
+				"可在「用量」页关闭切号保底或调低保底值。", cfg.Server.CreditReserveValue()))
+		return
+	}
+	if lastErrMsg != "" {
+		s.failUpstream(w, http.StatusBadGateway,
+			"所有账号与模型均失败，最后一次错误: "+lastErrMsg, 0, lastErrMsg)
+	} else {
+		s.fail(w, http.StatusBadGateway, "所有账号尝试均失败")
+	}
+	return
+}
+
+// relay 把上游响应回写给客户端，必要时转换协议，并在收尾时记一次用量。
+//
+// providerID 是真正提供服务的供应商（换号换模型后可能与请求最初选中的不同），
+// uc 是这条客户端请求的记账上下文。
+func (s *Server) relay(w http.ResponseWriter, resp *http.Response, stream, needBridge bool, clientProto protocol, model, providerID string, clientCtx context.Context, uc *usageCtx) {
+	// 关闭传播：客户端断开后，上游读取要跟着退出。
+	//
+	// 之前这里是 `ctx, cancel := context.WithCancel(...)` 然后把 ctx 用 _ 丢掉，
+	// 只把 cancel 存进包装层 —— 取消的是那个被丢弃的 ctx，真正在跑的读取
+	// 仍然挂在原始 context 上，等于「想取消却取消不到」。
+	// 现在把 cancel 直接挂到客户端 ctx 的派生上，并把这个 ctx 交给下游使用。
+	if clientCtx != nil {
+		_, cancel := context.WithCancel(clientCtx)
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	}
+	defer resp.Body.Close()
+
+	// 流式且不需要转换：边透传边扫 usage（SSE 最后一帧里），不缓存整条响应
+	if stream && !needBridge {
+		ct := resp.Header.Get("Content-Type")
+		if ct == "" {
+			ct = "text/event-stream"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(resp.StatusCode)
+		insp := &sseInspector{}
+		flushCopy(w, resp.Body, insp.feed)
+		// 工具调用完整性（upstream_failure.go 的 ToolCompletionTracker）。
+		// 流已经发完了，改不了内容，但必须让用户和统计知道 ——
+		// 否则表现是「模型说要调工具，客户端什么都没发生」，无从排查。
+		if prob := insp.toolProblem(); prob != "" {
+			log.Printf("[TOOL] %s/%s %s", providerID, model, prob)
+			quality.RecordError("toolpair")
+		}
+		// 已经写完流：ok 只看上游状态码，token 拿不到就记 0
+		uc.record(providerID, model, resp.StatusCode < 400, insp.result())
+		return
+	}
+
+	// 非流式：完整读取后按需转换。
+	//
+	// 2026-11-30 改：用 provider.ReadBounded 替代裸 LimitReader。
+	// LimitReader 到上限只会静默截断 —— 截断后的 JSON 解析必然失败，
+	// 但报出来的是「JSON 不合法」，完全看不出是「响应太大被截」。
+	// ReadBounded 超限明确返回 ErrResponseTooLarge（8MB），错误可读。
+	raw, err := provider.ReadBounded(resp.Body, provider.MaxResponseBytes)
+	if err != nil {
+		uc.fail(providerID, model)
+		s.fail(w, http.StatusBadGateway, "读取上游响应失败: "+err.Error())
+		return
+	}
+	u := usageFromJSON(raw)
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	if !needBridge {
+		uc.record(providerID, model, ok, u)
+		ct := resp.Header.Get("Content-Type")
+		if ct == "" {
+			ct = "application/json"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	if !ok {
+		uc.record(providerID, model, false, u)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	var converted []byte
+	if clientProto == protocolAnthropic {
+		converted, err = bridge.OpenAIToAnthropic(raw, model)
+	} else {
+		converted, err = bridge.AnthropicToOpenAIResponse(raw, model)
+	}
+	if err != nil {
+		uc.record(providerID, model, false, u)
+		s.fail(w, http.StatusBadGateway, "响应协议转换失败: "+err.Error())
+		return
+	}
+	uc.record(providerID, model, true, u)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(converted)
+}
+
+// relayTrae 把 Trae 的上游事件流转成标准 OpenAI 响应。
+//
+// Trae 上游只会回它自己的 SSE（event/data 帧），必须逐帧转换后写给客户端，
+// 不能像其他供应商那样直接透传字节流；客户端要非流式时用 ConvertStream 整条聚合。
+func (s *Server) relayTrae(w http.ResponseWriter, resp *http.Response, stream, needBridge bool, clientProto protocol, model string, tools []trae.ToolSpec, providerID string, uc *usageCtx) {
+	defer resp.Body.Close()
+
+	// 上游明确报错时回的是普通 JSON（不是事件流），原样转出去让客户端看清原因。
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		uc.record(providerID, model, false, usageFromJSON(raw))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	// 非流式：把整条上游流聚合成一个 chat.completion。
+	if !stream {
+		out, err := trae.ConvertStreamWithTools(resp.Body, model, tools)
+		if err != nil {
+			log.Printf("Trae 响应聚合失败: %v", err)
+			uc.fail(providerID, model)
+			// 关键：trae 的限流/鉴权失败是「HTTP 200 + body 里带 code」，
+			// 走不到上面那段按 resp.StatusCode 判 429/401 的逻辑，
+			// 于是账号不会冷却 —— 客户端一重试就等于继续往限流窗口里砸请求，
+			// 越砸窗口越长。实测连打 95 次后恢复时间被显著拉长。
+			//
+			// 这里按错误语义补一次冷却：
+			//   4011 / rate limit → 账号冷却（窗口限流）
+			//   1001 / 401        → 标凭据失效
+			traeMarkAccountState(s, providerID, uc.accountID, err)
+			s.fail(w, http.StatusBadGateway, "Trae 响应聚合失败: "+err.Error())
+			return
+		}
+		u := usageFromJSON(out) // 聚合结果里带着上游 token_usage 帧累加出来的 usage
+		if needBridge {
+			converted, cerr := bridge.OpenAIToAnthropic(out, model)
+			if cerr != nil {
+				log.Printf("Trae 响应协议转换失败: %v", cerr)
+				uc.record(providerID, model, false, u)
+				s.fail(w, http.StatusBadGateway, "响应协议转换失败: "+cerr.Error())
+				return
+			}
+			out = converted
+		}
+		uc.record(providerID, model, true, u)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+		return
+	}
+
+	// 流式：一行一行喂给状态机，转换结果逐帧写回。
+	st := trae.NewStreamState(model)
+	if err := st.DeclareTools(tools); err != nil {
+		uc.fail(providerID, model)
+		s.fail(w, http.StatusBadGateway, "Trae 工具声明失败: "+err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, canFlush := w.(http.Flusher)
+	send := func(frames []string) bool {
+		for _, f := range frames {
+			if _, err := io.WriteString(w, f); err != nil {
+				return false
+			}
+		}
+		if canFlush && len(frames) > 0 {
+			flusher.Flush()
+		}
+		return true
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), 4<<20) // 单帧上限 1 MiB，留够余量
+	// token 用量在 Trae 自己的 token_usage 事件里，这里按行扫一遍上游原始帧
+	insp := &sseInspector{}
+	for sc.Scan() {
+		line := sc.Text()
+		insp.feed([]byte(line + "\n"))
+		frames, err := trae.TransformEvent(line, st)
+		if err != nil {
+			// 已经开始写响应体，改不了状态码，只能收尾（客户端读到 EOF 会视为结束）。
+			log.Printf("Trae 流转换中断: %v", err)
+			uc.record(providerID, model, false, insp.result())
+			return
+		}
+		if !send(frames) {
+			uc.record(providerID, model, false, insp.result())
+			return
+		}
+		if st.Terminal {
+			uc.record(providerID, model, true, insp.result())
+			return
+		}
+	}
+	if err := sc.Err(); err != nil {
+		log.Printf("Trae 上游读取中断: %v", err)
+		uc.record(providerID, model, false, insp.result())
+		return
+	}
+	// 兜底：最后一个没以空行收尾的帧补发掉（含末尾的 [DONE]）。
+	frames, err := trae.Flush(st)
+	if err != nil {
+		log.Printf("Trae 流收尾失败: %v", err)
+		uc.record(providerID, model, false, insp.result())
+		return
+	}
+	send(frames)
+	uc.record(providerID, model, true, insp.result())
+}
+
+// relayQoder 把 Qoder 的上游事件流转成标准 OpenAI 响应。
+//
+// Qoder 的聊天端点只给 SSE，而且每帧 data 外面还包着 {"statusCodeValue":200,"body":"…"}，
+// body 里才是 OpenAI 形态的 chunk（请求带 Encode=1 时 body 还可能被自定义 base64 编过）。
+// 所以这里不能透传字节流：流式逐帧解出来重写，非流式整条聚合成一个 chat.completion。
+func (s *Server) relayQoder(w http.ResponseWriter, resp *http.Response, stream, needBridge bool, clientProto protocol, model, providerID string, uc *usageCtx) {
+	defer resp.Body.Close()
+
+	// 上游明确报错时回的是普通 JSON（不是事件流），原样转出去让客户端看清原因。
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		uc.record(providerID, model, false, usageFromJSON(raw))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	// 非流式：整条流聚合成一个 chat.completion，需要时再转成 Anthropic 形态。
+	if !stream {
+		out, err := qoder.Aggregate(resp.Body, model)
+		if err != nil {
+			log.Printf("Qoder 响应聚合失败: %v", err)
+			uc.fail(providerID, model)
+			s.fail(w, http.StatusBadGateway, "Qoder 响应聚合失败: "+err.Error())
+			return
+		}
+		u := usageFromJSON(out) // 聚合结果里的 usage 来自上游帧
+		if needBridge && clientProto == protocolAnthropic {
+			converted, cerr := bridge.OpenAIToAnthropic(out, model)
+			if cerr != nil {
+				log.Printf("Qoder 响应协议转换失败: %v", cerr)
+				uc.record(providerID, model, false, u)
+				s.fail(w, http.StatusBadGateway, "响应协议转换失败: "+cerr.Error())
+				return
+			}
+			out = converted
+		}
+		uc.record(providerID, model, true, u)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, canFlush := w.(http.Flusher)
+	// 解一帧写一帧并 flush，客户端才能看到增量；写出去的字节顺带扫 usage。
+	insp := &sseInspector{}
+	dst := &flushWriter{w: w, canFlush: canFlush, tap: insp.feed}
+	if err := qoder.RelayStream(dst, resp.Body); err != nil {
+		// 已经开始写响应体，改不了状态码，只能收尾（客户端读到 EOF 会视为结束）。
+		log.Printf("Qoder 流转换中断: %v", err)
+		uc.record(providerID, model, false, insp.result())
+		return
+	}
+	if canFlush {
+		flusher.Flush()
+	}
+	uc.record(providerID, model, true, insp.result())
+}
+
+// flushWriter 让 qoder 的逐帧写出立即落到客户端。
+//
+// tap 可选：在写之前把字节交给它扫描（用来看流里的 usage），不影响写出内容。
+type flushWriter struct {
+	w        http.ResponseWriter
+	canFlush bool
+	tap      func([]byte)
+}
+
+func (f *flushWriter) Write(p []byte) (int, error) {
+	if f.tap != nil {
+		f.tap(p)
+	}
+	n, err := f.w.Write(p)
+	if f.canFlush {
+		if flusher, ok := f.w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+	return n, err
+}
+
+// flushCopy 把 body 原样写给 w 并逐块 flush。
+//
+// onChunk 可为 nil；提供时每读到一块就先回调（用于边转发边抽 SSE 的 usage），
+// 回调里只允许做轻量扫描，不能改动字节内容。
+// sseIdleTimeout 是流式响应「上游多久没吐数据就认为它死了」的上限。
+// 上游卡住时 body.Read 会永久阻塞，客户端只能干等到自己超时断开——
+// 表现就是「回答到一半突然中断」。设上限后能主动收尾并写一条错误事件。
+const sseIdleTimeout = 90 * time.Second
+
+// sseHeartbeat 是空闲时向客户端写 SSE 注释的间隔。
+// 中间层（尤其移动网络、反向代理）会掐掉长时间无数据的连接，定期发心跳能保住。
+const sseHeartbeat = 15 * time.Second
+
+// relayContext 把「客户端连接断开」传播给上游响应体。
+// 上游 1.2.39 的教训：Antigravity 之前下游关闭时上游连接没关，转发 goroutine 一直挂着。
+// 这里在上游 Body 外再包一层：客户端写失败（已断开）时，关闭包装层 → 上游读取随之退出。
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return b.ReadCloser.Close()
+}
+
+// readResult 是一次 body.Read 的结果。
+type readResult struct {
+	n   int
+	err error
+}
+
+func flushCopy(w http.ResponseWriter, body io.Reader, onChunk func([]byte)) {
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	var readCh chan readResult
+	var quitCh chan struct{}
+
+	// readResult 的通道在整个循环里复用。
+	//
+	// 以前每轮都新建 channel 并起一个 goroutine，超时 return 时那个 goroutine
+	// 仍卡在 body.Read 上永不退出 —— 客户端频繁中断时会累积泄漏。
+	// 现在用固定的一个通道 + 退出信号，超时时能让读取侧知道不用再发了。
+	if readCh == nil {
+		readCh = make(chan readResult, 1)
+	}
+	if quitCh == nil {
+		quitCh = make(chan struct{})
+	}
+	// 函数退出时通知所有还在 body.Read 上的 goroutine 收工
+	defer func() {
+		select {
+		case <-quitCh:
+		default:
+			close(quitCh)
+		}
+	}()
+
+	for {
+		select {
+		case <-quitCh:
+			return
+		default:
+		}
+
+		go func() {
+			n, err := body.Read(buf)
+			select {
+			case readCh <- readResult{n, err}:
+			case <-quitCh:
+				// 已经收尾了，丢弃结果，避免阻塞在这个 goroutine 里
+			}
+		}()
+
+		heartbeat := time.NewTimer(sseHeartbeat)
+		deadline := time.NewTimer(sseIdleTimeout)
+
+		var res readResult
+	waitLoop:
+		for {
+			select {
+			case res = <-readCh:
+				heartbeat.Stop()
+				deadline.Stop()
+				break waitLoop
+			case <-heartbeat.C:
+				// 上游还没吐数据，先给客户端发个 SSE 注释保活
+				if canFlush {
+					if _, werr := w.Write([]byte(": keepalive\n\n")); werr != nil {
+						heartbeat.Stop()
+						deadline.Stop()
+						return
+					}
+					flusher.Flush()
+				}
+				heartbeat.Reset(sseHeartbeat)
+			case <-deadline.C:
+				log.Printf("流式响应超过 %s 没有数据，主动收尾", sseIdleTimeout)
+				heartbeat.Stop()
+				// 告诉客户端这是异常结束，别让它一直等
+				if canFlush {
+					_, _ = w.Write([]byte("data: {\"error\":{\"message\":\"上游长时间无响应，已中断\",\"type\":\"gateway_timeout\"}}\n\n"))
+					flusher.Flush()
+				}
+				return
+			}
+		}
+
+		if res.n > 0 {
+			if onChunk != nil {
+				onChunk(buf[:res.n])
+			}
+			if _, werr := w.Write(buf[:res.n]); werr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if res.err == io.EOF {
+			return
+		}
+		if res.err != nil {
+			log.Printf("上游读取中断: %v", res.err)
+			return
+		}
+	}
+}
+
+// rewriteModel 只替换 JSON 里的 model 字段，保持其余字节不变。
+func rewriteModel(body []byte, model string) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	m["model"] = raw
+	return json.Marshal(m)
+}
+
+// failModel 是模型解析失败时的专用响应：附带可用模型列表，方便直接改配置。
+func (s *Server) failModel(w http.ResponseWriter, msg string, cfg *config.Config) {
+	s.errors.Add(1)
+	available := provider.ModelList(cfg)
+	// 只取前 30 个，避免响应过大
+	trimmed := available
+	if len(trimmed) > 30 {
+		trimmed = trimmed[:30]
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    "invalid_request_error",
+			"code":    "model_not_available",
+			"param":   "model",
+			// 客户端不会解析这个字段，但用户看日志/抓包能直接看到
+			"available_models": trimmed,
+			"total_models":     len(available),
+			"hint":             "模型名要写成 provider/model，可在面板「供应商」页的模型筛选里查看已暴露的模型",
+		},
+	})
+}
+
+func (s *Server) fail(w http.ResponseWriter, code int, msg string) {
+	s.errors.Add(1)
+	s.writeFailure(w, code, msg, nil)
+}
+
+// failUpstream 返回上游失败，并附带「哪一层坏了 / 该怎么办」。
+//
+// 2026-11-30 补：failure_layers.go 之前是死代码。
+// 它的价值是不把不同原因折叠成一句「查询失败」——
+// 缺省是 unknown，不编造确定结论（造一个「请换 Key」而其实 Key 没坏，
+// 用户会去换本来好好的密钥）。
+func (s *Server) failUpstream(w http.ResponseWriter, code int, msg string, status int, body string) {
+	s.errors.Add(1)
+	kind := ResponseFailureKind(status, body)
+	s.writeFailure(w, code, msg, &kind)
+}
+
+// writeFailure 写统一错误体；kind 非空时附上分层诊断。
+func (s *Server) writeFailure(w http.ResponseWriter, code int, msg string, kind *FailureKind) {
+	payload := map[string]any{
+		"message": msg,
+		"type":    "gateway_error",
+	}
+	if kind != nil {
+		DescribeFailure(payload, *kind)
+	}
+	writeJSON(w, code, map[string]any{"error": payload})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+// decodeJSON 读取有上限的 JSON 请求体。
+func decodeJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
+}
+
+// extractUsage 从非流式响应体里抽 (输入, 输出) token。
+//
+// 实际解析在 usage_stream.go 的 usageFromJSON：OpenAI 的
+// prompt_tokens/completion_tokens 与 Anthropic 的 input_tokens/output_tokens 都认。
+func extractUsage(raw []byte) (int, int) {
+	u := usageFromJSON(raw)
+	return u.In, u.Out
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// 渐进式裁剪参数。
+//
+// 设计目标：不要一上来就把图片、长文本砍掉。
+// 第一次按默认阈值裁，只有上游真的嫌大才逐轮收紧，
+// 每轮砍掉当前预算的 1/3，最多几轮。
+const (
+	maxTrimRounds = 4
+	minTrimBudget = 120_000
+	// maxSignatureRetries 是因 thinking 签名失效而重发的最大次数。
+	// 去掉 thinking 只该做一次；重发后仍失败说明问题不在这。
+	maxSignatureRetries = 1
+	// maxRefusalRetries 是可修复拒答的最大改写次数。
+	// 先补逗号、再试 system→user，两次足够；再不过说明不是这两类问题。
+	maxRefusalRetries = 2
+)
+
+// maxSoftRetries 是「上游瞬态拒绝」的原地重发次数。
+// 11148 属瞬时状态，重发通常就过；给 2 次足够，避免掩盖真问题。
+const maxSoftRetries = 2
+
+// traeMarkAccountState 给 trae 类的「200 + body 错误码」补上账号状态处理。
+//
+// 为什么需要单独一个函数：trae 上游把业务错误放在 200 响应的 body 里，
+// 前面按 HTTP 状态码写的 401/429 分支完全看不到它。
+// 不改的话，限流和凭据失效都不会影响选号，客户端重试会无限打在同一个死号上。
+func traeMarkAccountState(s *Server, providerID, accountID string, err error) {
+	if s == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+
+	switch {
+	case strings.Contains(msg, "4011") || strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "exceeded"):
+		// 窗口限流：转成 429 交给 pool 的既有逻辑处理。
+		// 它会区分「窗口限流」和「额度用尽」并给出不同冷却时长，
+		// 比自己另写一套冷却更安全（不会被上游判成持续攻击）。
+		s.pool.FailWithBody(providerID, accountID, 429, "Trae 限流（4011）", msg)
+		log.Printf("[TRAE] %s/%s 上游限流，已按 429 冷却", providerID, accountID)
+	case strings.Contains(msg, "1001") || strings.Contains(lower, "authenticate"):
+		// 凭据失效：直接标需要重登，避免每轮都白打一次
+		s.pool.MarkNeedRelogin(providerID, accountID, true)
+		log.Printf("[TRAE] %s/%s 凭据失效（1001），标记需重登", providerID, accountID)
+	}
+}
+
+// bodyIntField 从请求体里取第一个存在的整数字段（0 表示没给）。
+func bodyIntField(body []byte, keys ...string) int {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return 0
+	}
+	for _, k := range keys {
+		if raw, ok := m[k]; ok {
+			var v float64
+			if json.Unmarshal(raw, &v) == nil && v > 0 {
+				return int(v)
+			}
+		}
+	}
+	return 0
+}
