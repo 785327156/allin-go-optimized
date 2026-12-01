@@ -32,7 +32,7 @@ var (
 	toolFilterMu     sync.RWMutex
 	toolFilterBanned = map[string]bool{} // 已被剔除的工具名
 	// toolFilterEnabled 默认关。通过 /api/quality 或配置开启。
-	toolFilterEnabled = false
+	toolFilterEnabled = true
 )
 
 // shouldFilterTool 判断一个工具是否应该被剔除。
