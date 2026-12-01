@@ -288,33 +288,6 @@
     <div style="font-size:14px;font-weight:600;color:var(--fg)">运行概览</div>
     <div style="font-size:11px;color:var(--dim);margin-top:2px">账号池状态、额度、当前可用模型</div>
   </div>
-  <!-- ==================== 健康结论（一行） ==================== -->
-  <div id="healthLine" style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:10px;margin-bottom:12px;background:rgba(63,185,80,.08);border:1px solid rgba(63,185,80,.3);font-size:13px">
-    <span id="healthLineDot" style="flex:0 0 auto;width:10px;height:10px;border-radius:50%;background:#3fb950"></span>
-    <span id="healthLineText" class="dim">正在读取健康状态…</span>
-  </div>
-
-  <!-- ==================== 账号健康卡片 ==================== -->
-  <div class="card" id="accountHealthCard">
-    <h2>账号健康</h2>
-    <div id="accountHealthGrid" class="statgrid"><span class="dim">加载中…</span></div>
-  </div>
-
-  <!-- ==================== 趋势（TTFT + 命中率） ==================== -->
-  <div class="card">
-    <h2>性能趋势</h2>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-      <div>
-        <div class="dim" style="font-size:11px;margin-bottom:4px">平均首字延迟 (TTFT)</div>
-        <div id="ttftSparkline" class="dim" style="font-size:12px">暂无数据</div>
-      </div>
-      <div>
-        <div class="dim" style="font-size:11px;margin-bottom:4px">缓存命中率</div>
-        <div id="hitSparkline" class="dim" style="font-size:12px">暂无数据</div>
-      </div>
-    </div>
-  </div>
-
   <div class="card">
     <h2>运行状态</h2>
     <div class="statgrid" id="statGrid"><div class="dim">加载中…</div></div>
@@ -1778,8 +1751,6 @@ async function loadHealthOverview() {
     const q = await api('/api/quality');
     if (q && q.realErrors != null) errCount += q.realErrors;
   } catch (e) { /* quality 可能不存在 */ }
-  const dot = el('healthLineDot');
-  const txt = el('healthLineText');
   if (errCount === 0) {
     dot.style.background = '#3fb950';
     txt.textContent = okCount > 0 ? '一切正常，无需处理' : '读取中…';
